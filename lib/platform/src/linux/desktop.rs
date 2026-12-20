@@ -7,7 +7,7 @@
 //! Nothing here blocks the event loop on something that waits for the user.
 
 #[cfg(feature = "notifications")]
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 use std::{
 	future::{Future, poll_fn},
 	io::ErrorKind,
@@ -21,7 +21,11 @@ use std::{
 };
 
 use futures_core::Stream as _;
+#[cfg(feature = "notifications")]
+use serde::Serialize;
 use stencil_thread::{Builder, Qos};
+#[cfg(feature = "notifications")]
+use zbus::DynamicType;
 use zbus::{
 	Connection, MatchRule, Message as BusMessage, MessageStream, OwnedVariant, Variant,
 	connection::Builder as BusBuilder, message::Type as MessageType,
@@ -33,7 +37,7 @@ use super::{
 };
 use crate::HostError;
 #[cfg(feature = "notifications")]
-use crate::{Event, Notification, app_identity};
+use crate::{AppIdentity, Event, Notification, app_identity};
 
 /// The settings portal's bus name.
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
@@ -351,6 +355,37 @@ fn open_unrevealed(inbox: &flume::Receiver<Request>) {
 	}
 }
 
+/// The `Notify` arguments, with the same desktop entry and icon names used
+/// by Linux app registration.
+#[cfg(feature = "notifications")]
+fn notify_body<'a>(
+	app: &'a AppIdentity,
+	replaces: u32,
+	notification: &'a Notification,
+	open: &'a str,
+) -> impl Serialize + DynamicType + 'a {
+	let summary = match &notification.subtitle {
+		Some(subtitle) => Cow::Owned(format!("{} — {subtitle}", notification.title)),
+		None => Cow::Borrowed(notification.title.as_str()),
+	};
+	let mut actions = vec!["default", open];
+	for action in &notification.actions {
+		actions.extend([action.id.as_str(), action.label.as_str()]);
+	}
+	let desktop_entry = app.id.as_str();
+	let icon = app.icon.map_or("", |_| desktop_entry);
+	let mut hints = HashMap::from([
+		("urgency", Variant::from(1_u8)),
+		("sender-pid", Variant::from(i64::from(std::process::id()))),
+		("desktop-entry", Variant::from(desktop_entry)),
+	]);
+	if notification.silent {
+		hints.insert("suppress-sound", Variant::from(true));
+	}
+	// Use the server's own expiry (-1).
+	(app.name.as_str(), replaces, icon, summary, notification.body.as_str(), actions, hints, -1_i32)
+}
+
 /// What the desktop's thread holds.
 struct State {
 	/// The event loop's waker.
@@ -470,26 +505,8 @@ impl State {
 	#[cfg(feature = "notifications")]
 	fn notify(&mut self, conn: &Connection, window: u64, notification: &Notification) {
 		let replaces = self.server_id(&notification.id).unwrap_or(0);
-		let title = match &notification.subtitle {
-			Some(subtitle) => format!("{} — {subtitle}", notification.title),
-			None => notification.title.clone(),
-		};
 		let open = stencil_i18n::tr!("notification.open");
-		let mut actions = vec!["default", open.as_ref()];
-		for action in &notification.actions {
-			actions.extend([action.id.as_str(), action.label.as_str()]);
-		}
-		let mut hints = HashMap::from([
-			("urgency", Variant::from(1_u8)),
-			("sender-pid", Variant::from(i64::from(std::process::id()))),
-		]);
-		if notification.silent {
-			hints.insert("suppress-sound", Variant::from(true));
-		}
-		let app = app_identity().name.as_str();
-		let (summary, text) = (title.as_str(), notification.body.as_str());
-		// No icon, and the server's own expiry (-1).
-		let body = (app, replaces, "", summary, text, actions, hints, -1_i32);
+		let body = notify_body(app_identity(), replaces, notification, &open);
 		let posted = wait(conn.call_method(
 			Some(NOTIFICATIONS),
 			NOTIFICATIONS_PATH,
@@ -567,6 +584,46 @@ fn apply_setting(settings: &mut DesktopSettings, namespace: &str, key: &str, val
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[cfg(feature = "notifications")]
+	#[test]
+	fn notify_uses_installed_app_identity_independent_of_the_summary() {
+		type Received<'a> = (
+			&'a str,
+			u32,
+			&'a str,
+			&'a str,
+			&'a str,
+			Vec<&'a str>,
+			HashMap<&'a str, Variant<'a>>,
+			i32,
+		);
+		const ICON: crate::AppIcon = crate::AppIcon { png: &[], icns: &[], ico: &[] };
+		let mut app = AppIdentity {
+			id:     "com.example.app".into(),
+			name:   "Example".into(),
+			icon:   None,
+			bundle: crate::BundleConfig::DEFAULT,
+		};
+		for (icon, subtitle, expected_summary, expected_icon) in [
+			(Some(&ICON), None, "main-session", "com.example.app"),
+			(None, Some("Workspace"), "main-session — Workspace", ""),
+		] {
+			app.icon = icon;
+			let notification = Notification {
+				title: "main-session".into(),
+				subtitle: subtitle.map(String::from),
+				..Notification::default()
+			};
+			let message = BusMessage::method_call(NOTIFICATIONS_PATH, "Notify")
+				.build(&notify_body(&app, 0, &notification, "Open"))
+				.unwrap();
+			let body = message.body();
+			let (name, _, icon, summary, _, _, hints, _): Received<'_> = body.deserialize().unwrap();
+			assert_eq!((name, summary, icon), ("Example", expected_summary, expected_icon));
+			assert_eq!(hints.get("desktop-entry"), Some(&Variant::from("com.example.app")));
+		}
+	}
 
 	/// `value` inside a variant, as the portal's `Read` wraps it.
 	fn boxed(value: Variant<'static>) -> Variant<'static> {

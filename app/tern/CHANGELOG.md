@@ -104,6 +104,7 @@ versions (`src/changelog.rs`).
 
 - With kitty key event reporting on, apps using the Rust, Python or TypeScript SDK could treat releasing a key as a second press
 - Go SDK: programs slowed down while receiving very large pastes
+- Canvas plugins couldn’t apply drag reorders or drops because the action didn’t identify the moved item
 
 
 ## 1.0.0

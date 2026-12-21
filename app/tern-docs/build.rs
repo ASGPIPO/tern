@@ -32,7 +32,10 @@ struct Entry<'a> {
 }
 
 fn main() {
-	let book = Path::new(env!("CARGO_MANIFEST_DIR")).join(BOOK);
+	// Read when the script runs, not baked in when it compiles: a target
+	// directory shared by several checkouts reuses one compiled script.
+	let manifest = env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+	let book = Path::new(&manifest).join(BOOK);
 	let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
 	let pages = out.join("pages");
 	fs::create_dir_all(&pages).expect("creating OUT_DIR/pages");
